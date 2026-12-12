@@ -42,6 +42,44 @@ class Tenant:
         await self.engine.dispose()
 
 
+async def open_tenant(
+    base_settings: Settings,
+    user_id: int,
+    token: str,
+    folder: Path,
+    send: SendMessage,
+    sync_slots: asyncio.Semaphore,
+) -> Tenant:
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings = base_settings.model_copy(
+        update={
+            "database_path": folder / "portfolio.db",
+            "tinvest_token": SecretStr(token),
+            "guest_telegram_user_id": None,
+            "guest_tinvest_token": None,
+            "allowed_telegram_user_ids": {user_id},
+            "default_account_ids": set(),
+            "report_mode": "off",
+        }
+    )
+    engine = engine_for(settings.database_path)
+    session = broker_session(settings.tinvest_ca_file)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(upgrade_database)
+        store = Store(engine)
+        await recover(store)
+        broker = TInvest(session, token)
+        sync = Synchronizer(broker, store, settings.operation_overlap_days)
+        monitor = MonitorBot(store, broker, sync, settings)
+        workers = start_workers(monitor, settings, send, sync_slots)
+        return Tenant(monitor, engine, session, workers)
+    except BaseException:
+        await session.close()
+        await engine.dispose()
+        raise
+
+
 class TenantManager:
     def __init__(
         self,
@@ -81,33 +119,14 @@ class TenantManager:
             c not in "0123456789abcdef" for c in profile.profile_id
         ):
             raise ValueError("Повреждён идентификатор профиля")
-        folder = self.workspace / profile.profile_id
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        settings = self.settings.model_copy(
-            update={
-                "database_path": folder / "portfolio.db",
-                "tinvest_token": SecretStr(token),
-                "allowed_telegram_user_ids": {profile.user_id},
-                "default_account_ids": set(),
-                "report_mode": "off",
-            }
+        self.profiles[profile.user_id] = await open_tenant(
+            self.settings,
+            profile.user_id,
+            token,
+            self.workspace / profile.profile_id,
+            self.send,
+            self.sync_slots,
         )
-        engine = engine_for(settings.database_path)
-        session = broker_session(settings.tinvest_ca_file)
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(upgrade_database)
-            store = Store(engine)
-            await recover(store)
-            broker = TInvest(session, token)
-            sync = Synchronizer(broker, store, settings.operation_overlap_days)
-            monitor = MonitorBot(store, broker, sync, settings)
-            workers = start_workers(monitor, settings, self.send, self.sync_slots)
-            self.profiles[profile.user_id] = Tenant(monitor, engine, session, workers)
-        except BaseException:
-            await session.close()
-            await engine.dispose()
-            raise
 
     async def confirm(self, user: int, code: str) -> bool:
         async with self.lock:

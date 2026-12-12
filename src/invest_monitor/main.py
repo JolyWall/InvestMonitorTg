@@ -15,12 +15,12 @@ from .broker import TInvest, broker_session
 from .config import Settings
 from .delivery import recover
 from .invitations import InvitationRegistry
-from .onboarding_bot import invitation_router
+from .onboarding_bot import identity_router, invitation_router
 from .onboarding_web import onboarding_app
 from .runtime import repeat, start_workers, stop_workers
 from .store import SCHEMA_VERSION, Store, engine_for
 from .sync import Synchronizer
-from .tenants import TenantManager
+from .tenants import TenantManager, open_tenant
 
 LOG = logging.getLogger(__name__)
 
@@ -68,6 +68,7 @@ async def run_locked(settings: Settings) -> None:
 async def serve(bot: Bot, owner: MonitorBot, settings: Settings) -> None:
     dp = Dispatcher()
     sync_slots = asyncio.Semaphore(2)
+    dp.include_router(identity_router())
 
     async def send(user: int, message: str) -> None:
         await bot.send_message(user, message, request_timeout=20)
@@ -75,6 +76,7 @@ async def serve(bot: Bot, owner: MonitorBot, settings: Settings) -> None:
     registry_engine = None
     manager = None
     runner = None
+    guest = None
     workers: list[asyncio.Task[None]] = []
     try:
         if settings.onboarding_public_url and settings.onboarding_key is not None:
@@ -95,7 +97,26 @@ async def serve(bot: Bot, owner: MonitorBot, settings: Settings) -> None:
             await runner.setup()
             await web.TCPSite(runner, "127.0.0.1", settings.onboarding_port).start()
             workers.append(asyncio.create_task(repeat("срок приглашений", 60, registry.expire)))
-        dp.include_router(owner.router(manager.resolve if manager is not None else None))
+        guest_id = settings.guest_telegram_user_id
+        guest_token = settings.guest_tinvest_token
+        if guest_id is not None and guest_token is not None:
+            guest = await open_tenant(
+                settings,
+                guest_id,
+                guest_token.get_secret_value(),
+                settings.database_path.parent / "manual" / str(guest_id),
+                send,
+                sync_slots,
+            )
+
+        def resolve(user_id: int) -> MonitorBot | None:
+            if guest is not None and user_id == guest_id:
+                return guest.monitor
+            return manager.resolve(user_id) if manager is not None else owner.owner_profile(user_id)
+
+        dp.include_router(
+            owner.router(resolve if manager is not None or guest is not None else None)
+        )
         workers.extend(start_workers(owner, settings, send, sync_slots))
         await dp.start_polling(
             bot,
@@ -107,6 +128,8 @@ async def serve(bot: Bot, owner: MonitorBot, settings: Settings) -> None:
         if runner is not None:
             await runner.cleanup()
         await stop_workers(workers)
+        if guest is not None:
+            await guest.stop()
         if manager is not None:
             await manager.close()
         if registry_engine is not None:

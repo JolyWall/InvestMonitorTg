@@ -12,7 +12,7 @@ USER_ID = re.compile(r"[1-9][0-9]{0,15}")
 CONFIRM_CODE = re.compile(r"[0-9A-F]{8}")
 
 
-def invitation_router(manager: TenantManager, origin: str, owners: set[int]) -> Router:
+def identity_router() -> Router:
     router = Router()
     router.message.filter(F.chat.type == "private", F.from_user)
 
@@ -20,6 +20,13 @@ def invitation_router(manager: TenantManager, origin: str, owners: set[int]) -> 
     async def show_id(message: Message) -> None:
         assert message.from_user is not None
         await message.answer(f"Ваш Telegram ID: {message.from_user.id}")
+
+    return router
+
+
+def invitation_router(manager: TenantManager, origin: str, owners: set[int]) -> Router:
+    router = Router()
+    router.message.filter(F.chat.type == "private", F.from_user)
 
     @router.message(Command("invite", "revoke"), F.from_user.id.in_(owners))
     async def manage(message: Message) -> None:

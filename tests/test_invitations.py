@@ -240,3 +240,42 @@ async def test_only_owner_can_invite_through_telegram(registry: InvitationRegist
     url = method.reply_markup.inline_keyboard[0][0].url
     assert url.startswith(f"{ORIGIN}/connect#")
     assert method.protect_content
+
+
+async def test_manual_guest_uses_separate_profile_without_web(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogram import Dispatcher
+
+    from invest_monitor.main import serve
+
+    settings = Settings(
+        telegram_bot_token="123456:example",
+        tinvest_token="owner-token",
+        allowed_telegram_user_ids={1},
+        default_account_ids={"owner-account"},
+        guest_telegram_user_id=2,
+        guest_tinvest_token="guest-token",
+        database_path=tmp_path / "owner.db",
+    )
+    owner = MonitorBot(Mock(), Mock(), Mock(), settings)
+    router = Mock(wraps=owner.router)
+    monkeypatch.setattr(owner, "router", router)
+    monkeypatch.setattr("invest_monitor.main.start_workers", lambda *args: [])
+    monkeypatch.setattr("invest_monitor.tenants.start_workers", lambda *args: [])
+    monkeypatch.setattr("invest_monitor.main.web.AppRunner", Mock(side_effect=AssertionError))
+
+    async def polling(dispatcher, bot, **kwargs):
+        resolver = router.call_args.args[0]
+        assert resolver(1) is owner
+        guest = resolver(2)
+        assert guest is not None and guest is not owner
+        assert resolver(3) is None
+        assert guest.settings.allowed_telegram_user_ids == {2}
+        assert guest.settings.default_account_ids == set()
+        assert guest.broker.token == "guest-token"
+        assert guest.settings.database_path == tmp_path / "manual" / "2" / "portfolio.db"
+
+    monkeypatch.setattr(Dispatcher, "start_polling", polling)
+    await serve(Mock(), owner, settings)
+    assert not (tmp_path / "invitations.db").exists()

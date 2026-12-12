@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     onboarding_port: int = Field(default=8765, ge=1024, le=65535)
     onboarding_key: SecretStr | None = None
     allowed_telegram_user_ids: set[int] = Field(min_length=1)
+    guest_telegram_user_id: int | None = Field(default=None, gt=0, lt=2**52)
+    guest_tinvest_token: SecretStr | None = None
     default_account_ids: set[str] = Field(default_factory=set)
     database_path: Path = Path("data/invest_monitor.db")
     app_timezone: str = "Europe/Moscow"
@@ -76,6 +78,20 @@ class Settings(BaseSettings):
     def validate_onboarding(self) -> "Settings":
         if self.onboarding_public_url and self.onboarding_key is None:
             raise ValueError("Для приглашений нужен ONBOARDING_KEY")
+        return self
+
+    @model_validator(mode="after")
+    def validate_guest(self) -> "Settings":
+        guest = self.guest_telegram_user_id
+        token = self.guest_tinvest_token
+        if (guest is None) != (token is None):
+            raise ValueError("Укажите GUEST_TELEGRAM_USER_ID и GUEST_TINVEST_TOKEN вместе")
+        if guest is not None and (
+            guest in self.allowed_telegram_user_ids
+            or self.onboarding_public_url is not None
+            or token == self.tinvest_token
+        ):
+            raise ValueError("Для ручного профиля нужны отдельные Telegram ID и токен")
         return self
 
     @model_validator(mode="after")
