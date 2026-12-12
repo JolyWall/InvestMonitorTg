@@ -32,7 +32,7 @@ class SyntheticCalendar:
 
 
 async def test_report_recovers_saved_snapshot_and_keeps_scope_private(store: Store) -> None:
-    closing = datetime.now(UTC) - timedelta(days=2)
+    closing = (datetime.now(UTC) - timedelta(days=2)).replace(hour=18, minute=0)
     settings = Settings.model_validate(
         {
             "telegram_bot_token": "fixture",
@@ -51,6 +51,8 @@ async def test_report_recovers_saved_snapshot_and_keeps_scope_private(store: Sto
                 "positions": [],
                 "portfolio": {
                     "totalAmountPortfolio": {"units": str(value), "currency": "rub"},
+                    "dailyYield": {"units": "17", "currency": "rub"},
+                    "dailyYieldRelative": {"units": "3" if key == "included" else "9"},
                 },
             }
             for key, value in (("included", balance), ("excluded", 123456))
@@ -62,6 +64,7 @@ async def test_report_recovers_saved_snapshot_and_keeps_scope_private(store: Sto
     async with store.engine.connect() as conn:
         item = (await conn.execute(select(outbox))).one()
         assert item.user_id == 7
-        assert "+25.00%" in item.text
-        assert "RUB" not in item.text
+        assert "За день по данным брокера · +3.00%" in item.text
+        assert "+9.00%" not in item.text
+        assert "RUB" not in item.text and "₽" not in item.text
         assert "Покрытие ценами закрытия неизвестно." in item.text

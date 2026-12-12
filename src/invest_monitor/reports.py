@@ -6,6 +6,7 @@ from .broker import INSTRUMENTS, MARKET, Broker
 from .config import Settings
 from .delivery import enqueue
 from .domain import Payload, timestamp
+from .performance import broker_performance
 from .store import Store
 from .views import change_text, headline, history_points, local_time, scope_for, select_portfolios
 
@@ -144,24 +145,23 @@ async def schedule_reports(store: Store, broker: Broker, settings: Settings) -> 
                         "fixed": "по времени",
                     }[session]
                 )
+                portfolios = select_portfolios(data, scope)
                 value = (
                     f"Снимок брокера · {local_time(at, tz)}"
                     if settings.hide_report_amounts
-                    else headline(at, select_portfolios(data, scope), tz)
+                    else headline(at, portfolios, tz)
                 )
                 coverage = (
                     f"Цены закрытия за дату получены: {close_count}/{len(ids)}."
                     if close_count is not None
                     else "Покрытие ценами закрытия неизвестно."
                 )
-                prior = [
-                    (date, snapshot)
-                    for date, snapshot in history
-                    if timestamp(date).astimezone(tz).date() < date_at
-                ]
-                preceding = history_points(prior, scope)[-1:]
-                comparison = preceding + history_points([(at, data)], scope)
-                daily_change = change_text(comparison, hide_amount=settings.hide_report_amounts)
+                performance = broker_performance(portfolios)
+                daily_change = (
+                    f"За день по данным брокера · {performance.daily_text(hide_amount=settings.hide_report_amounts)}"
+                    if timestamp(at).astimezone(tz).date() == date_at
+                    else "Снимок относится к другой дате."
+                )
                 text = f"{intro}\n{value}\n{daily_change}\n{coverage}"
                 await enqueue(
                     store, f"{user}:{scope_hash}:{date_at}:{session}:daily", user, text, now

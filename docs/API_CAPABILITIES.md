@@ -5,7 +5,7 @@
 | Метод | Применение |
 |---|---|
 | GetAccounts | Список счетов, статусы, дата открытия и уровень доступа. |
-| GetPortfolio | Брокерская оценка в RUB, позиции в штуках, цена в деньгах за штуку, НКД в валюте инструмента. |
+| GetPortfolio | Брокерская оценка в RUB, дневной результат `dailyYield` и `dailyYieldRelative`, текущая относительная доходность `expectedYield`, позиции в штуках, цена в деньгах за штуку, НКД в валюте инструмента. |
 | GetPositions | Денежные позиции и заблокированные суммы в исходных валютах. |
 | GetOperationsByCursor | Исполненные операции, платёж в исходной валюте и курсор пагинации. Контракт предупреждает об изменяемом ID операции. |
 | GetInstrumentBy, BondBy, ShareBy | Идентификация по UID и карточки. |
@@ -21,3 +21,7 @@ OpenAPI подтверждает опубликованные пути REST и �
 - [OpenAPI](https://tinkoff.github.io/investAPI/swagger-ui/openapi.yaml)
 - [Protobuf-контракты](https://github.com/Tinkoff/investAPI/tree/main/src/docs/contracts)
 - [Инструкция SDK](https://github.com/Tinkoff/invest-python)
+
+Дневные поля REST-ответа соответствуют именам ProtoJSON из контракта `OperationsService` в публичном зеркале T‑Tech SDK 1.49.3. Портал разработчика из Codex Cloud ответил HTTP 503. В проверенном сервисе нет метода истории стоимости всего портфеля и отдельного поля с подтверждённой суммой результата за весь срок.
+
+- [Контракт OperationsService в зеркале SDK](https://github.com/galaevpavel-hue/invest-python/blob/HEAD/protos/t_tech/invest/grpc/operations.proto)

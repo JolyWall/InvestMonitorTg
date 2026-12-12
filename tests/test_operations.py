@@ -14,9 +14,10 @@ from sqlalchemy import select, update
 
 from invest_monitor.backup import copy_database
 from invest_monitor.bot import PrivateAccess
+from invest_monitor.charts import chart_bytes
 from invest_monitor.config import Settings
 from invest_monitor.delivery import deliver_one, enqueue, recover
-from invest_monitor.exports import chart_bytes, csv_bytes, xlsx_bytes
+from invest_monitor.exports import csv_bytes, xlsx_bytes
 from invest_monitor.reports import sessions
 from invest_monitor.store import Store, outbox
 
@@ -113,7 +114,14 @@ def test_safe_exports() -> None:
     assert csv_bytes(rows).decode("utf-8-sig").startswith("'=1+1,'  @A")
     book = load_workbook(BytesIO(xlsx_bytes({"Данные": rows})))
     assert book["Данные"]["A1"].data_type == "s"
-    assert chart_bytes([1, 2], [Decimal(4), Decimal(5)], "Капитал").startswith(b"\x89PNG")
+    now = datetime.now(UTC)
+    assert chart_bytes(
+        [now - timedelta(days=1), now],
+        [Decimal(4), Decimal(5)],
+        "Капитал",
+        "₽",
+        series="Снимки портфеля",
+    ).startswith(b"\x89PNG")
 
 
 async def test_alert_is_queued_only_once(store: Store) -> None:

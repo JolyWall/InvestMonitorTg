@@ -8,7 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile,
@@ -19,19 +19,23 @@ from aiogram.types import (
     Message,
     TelegramObject,
 )
+from aiogram.utils.formatting import Bold, Italic, Text, as_list
 
-from .broker import INSTRUMENTS, MARKET, Broker, BrokerError
+from .broker import INSTRUMENTS, Broker, BrokerError
+from .charts import chart_bytes
 from .config import Settings
 from .delivery import state_counts
-from .domain import ZERO, Money, Payload, quotation, timestamp
-from .exports import chart_bytes, csv_bytes, sheets, xlsx_bytes
+from .domain import Money, Payload, quotation, timestamp
+from .exports import csv_bytes, sheets, xlsx_bytes
+from .market_pages import MarketPages
 from .notify import clear_alerts, get_alerts, save_alert
-from .performance import PeriodResult, investment_result
+from .performance import broker_performance, format_percent, read_percent
 from .store import Store
 from .sync import Synchronizer
 from .views import (
     card,
     change_text,
+    field,
     history_points,
     instrument_label,
     local_time,
@@ -41,7 +45,6 @@ from .views import (
     scope_for,
     select_portfolios,
     summary,
-    totals,
 )
 
 LOG = logging.getLogger(__name__)
@@ -56,41 +59,58 @@ MENU = [
 
 
 Buttons = list[list[tuple[str, str]]]
+MessageText = str | Text
+CALENDAR_PAGE_SIZE = 8
 
 
 @dataclass(frozen=True)
 class ChartPage:
-    text: str
+    text: MessageText
     rows: Buttons
     image: bytes
 
 
-async def show_page(
-    message: Message, page: tuple[str, Buttons] | ChartPage, route: str, *, editing: bool
-) -> None:
+Page = tuple[MessageText, Buttons] | ChartPage
+
+
+def limited(text: MessageText, limit: int) -> Text:
+    rich = text if isinstance(text, Text) else Text(text)
+    if len(rich) <= limit:
+        return rich
+    suffix = "\n… Список сокращён."
+    plain, _ = rich.render()
+    prefix = plain.encode("utf-16-le")[: (limit - len(suffix)) * 2].decode(
+        "utf-16-le", errors="ignore"
+    )
+    if "\n" in prefix:
+        prefix = prefix.rsplit("\n", 1)[0]
+    return Text(prefix, suffix)
+
+
+async def show_page(message: Message, page: Page, route: str, *, editing: bool) -> None:
     text, rows = (page.text, page.rows) if isinstance(page, ChartPage) else page
     markup = keyboard(rows if route == "menu" else [*rows, [("Главное меню", "menu")]])
     if isinstance(page, ChartPage):
         photo = BufferedInputFile(page.image, filename="chart.png")
-        caption = text[:900]
+        caption = limited(text, 1000).as_caption_kwargs()
         if editing:
-            await message.edit_media(
-                InputMediaPhoto(media=photo, caption=caption), reply_markup=markup
-            )
+            await message.edit_media(InputMediaPhoto(media=photo, **caption), reply_markup=markup)
         else:
-            await message.answer_photo(photo, caption=caption, reply_markup=markup)
-    elif editing and message.photo:
-        # Telegram cannot turn a photo into a plain text message.
-        await message.answer(intact(text), reply_markup=markup)
-        try:
-            await message.delete()
-        except TelegramBadRequest:
-            LOG.warning("Telegram не разрешил удалить сообщение с графиком")
-            await message.edit_reply_markup()
-    elif editing:
-        await message.edit_text(intact(text), reply_markup=markup)
+            await message.answer_photo(photo, **caption, reply_markup=markup)
     else:
-        await message.answer(intact(text), reply_markup=markup)
+        body = limited(text, 4000).as_kwargs()
+        if editing and message.photo:
+            # Telegram cannot turn a photo into a plain text message.
+            await message.answer(**body, reply_markup=markup)
+            try:
+                await message.delete()
+            except TelegramBadRequest:
+                LOG.warning("Telegram не разрешил удалить сообщение с графиком")
+                await message.edit_reply_markup()
+        elif editing:
+            await message.edit_text(**body, reply_markup=markup)
+        else:
+            await message.answer(**body, reply_markup=markup)
 
 
 def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -100,10 +120,6 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
             for row in rows
         ]
     )
-
-
-def intact(text: str) -> str:
-    return text if len(text) <= 3900 else text[:3850] + "\n… Список сокращён."
 
 
 class PrivateAccess(BaseMiddleware):
@@ -142,6 +158,8 @@ class MonitorBot:
     ) -> None:
         self.store = store
         self.broker = broker
+        self.market = MarketPages(broker)
+        self.opening_pages: set[tuple[int, int]] = set()
         self.sync = sync
         self.settings = settings
         self.tz = ZoneInfo(settings.app_timezone)
@@ -191,29 +209,46 @@ class MonitorBot:
         portfolios: Payload,
         *,
         expanded: bool = False,
-        opening_portfolios: Payload | None = None,
-    ) -> tuple[str, Buttons]:
-        request = {"idType": "INSTRUMENT_ID_TYPE_UID", "id": uid}
-        item = (await self.broker.read(INSTRUMENTS, "GetInstrumentBy", request))["instrument"]
+        snapshot_at: str | None = None,
+    ) -> tuple[Text, Buttons]:
+        positions = position_items(portfolios)
+        owned = [position for _, position in positions if position.get("instrumentUid") == uid]
+        cached = next((p["instrument"] for p in owned if p.get("instrument")), None)
+        item = cached or await self.market.instrument(uid)
         kind = item.get("instrumentType")
-        if kind in {"share", "bond"}:
-            details = (
-                await self.broker.read(
-                    INSTRUMENTS, "BondBy" if kind == "bond" else "ShareBy", request
-                )
-            )["instrument"]
-            item = {**item, **details}
-        response = await self.broker.read(MARKET, "GetLastPrices", {"instrumentId": [uid]})
-        quote = next(
-            (q for q in response.get("lastPrices", []) if q.get("instrumentUid") == uid), None
-        )
+        quote = None
+        details_unavailable = False
+        has_snapshot_price = any(p.get("currentPrice") for p in owned)
+        if expanded and kind in {"share", "bond"}:
+            details, quote_result = await asyncio.gather(
+                self.market.instrument(uid, kind), self.market.quote(uid), return_exceptions=True
+            )
+            if isinstance(details, BrokerError):
+                details_unavailable = True
+            elif isinstance(details, BaseException):
+                raise details
+            else:
+                item = {**item, **details}
+            if isinstance(quote_result, BrokerError):
+                quote = None
+            elif isinstance(quote_result, BaseException):
+                raise quote_result
+            else:
+                quote = quote_result
+        elif not has_snapshot_price:
+            try:
+                quote = await self.market.quote(uid)
+            except BrokerError:
+                pass
+
         text = card(
             item,
-            position_items(portfolios),
+            positions,
             quote,
             self.tz,
             expanded=expanded,
-            opening_positions=position_items(opening_portfolios) if opening_portfolios else None,
+            snapshot_at=snapshot_at,
+            details_unavailable=details_unavailable,
         )
         return text, [
             [
@@ -223,105 +258,112 @@ class MonitorBot:
             [("Назад", "bonds:0" if kind == "bond" else "stocks:0")],
         ]
 
-    async def calendar(self, portfolios: Payload) -> str:
-        now = datetime.now(UTC)
+    async def calendar(
+        self, portfolios: Payload, filter_by: str, page: int
+    ) -> tuple[Text, Buttons]:
+        kind_filter = {"coupons": "bond", "dividends": "share"}.get(filter_by)
+        title = {"coupons": "Будущие купоны", "dividends": "Реестры дивидендов"}.get(
+            filter_by, "Календарь выплат"
+        )
+        today = datetime.now(self.tz).date()
+        start = datetime.combine(today, time.min, tzinfo=self.tz).astimezone(UTC)
         requests = {}
-        for _, position in position_items(portfolios):
+        for _, position in position_items(portfolios, kind_filter):
             figi, kind = position.get("figi"), position.get("instrumentType")
             if figi and kind in {"share", "bond"}:
                 requests[figi] = (kind, position_label(position))
-        events: list[tuple[datetime, str]] = []
+
+        async def payments(figi: str, kind: str, label: str) -> list[tuple[datetime, str, str]]:
+            events = await self.market.payment_events(figi, kind, start)
+            kind_label = "купон" if kind == "bond" else "реестр"
+            name = label if kind_filter else f"{label} · {kind_label}"
+            return [(at, name, Money.parse(value).format()) for at, value in events if at >= start]
+
+        tasks = [
+            asyncio.create_task(payments(figi, kind, label))
+            for figi, (kind, label) in list(requests.items())[:25]
+        ]
+        events: list[tuple[datetime, str, str]] = []
         unavailable = 0
-        for figi, (kind, label) in list(requests.items())[:25]:
-            bond = kind == "bond"
+        if tasks:
             try:
-                response = await self.broker.read(
-                    INSTRUMENTS,
-                    "GetBondCoupons" if bond else "GetDividends",
-                    {
-                        "figi": figi,
-                        "from": now.isoformat(),
-                        "to": (now + timedelta(days=90)).isoformat(),
-                    },
-                )
-            except BrokerError:
-                unavailable += 1
-                continue
-            for item in response.get("events" if bond else "dividends", []):
-                date = item.get("couponDate" if bond else "recordDate")
-                value = item.get("payOneBond" if bond else "dividendNet")
-                if date and value and timestamp(date) >= now:
-                    kind_label = "купон" if bond else "реестр дивидендов"
-                    events.append(
-                        (timestamp(date), f"• {label} · {kind_label} {Money.parse(value).format()}")
-                    )
-        lines = ["Календарь на 90 дней", "Суммы за одну бумагу"]
+                done, pending = await asyncio.wait(tasks, timeout=12)
+                unavailable += len(pending)
+                for task in done:
+                    try:
+                        events.extend(task.result())
+                    except BrokerError:
+                        unavailable += 1
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        ordered = sorted(events)
+        last_page = max(0, (len(ordered) - 1) // CALENDAR_PAGE_SIZE)
+        page = min(page, last_page)
+        lines: list[str | Text] = [Bold(title), Italic("Ближайшие 90 дней · суммы за одну бумагу")]
         previous_date = None
-        for event_at, label in sorted(events)[:35]:
+        for event_at, label, amount in ordered[
+            page * CALENDAR_PAGE_SIZE : (page + 1) * CALENDAR_PAGE_SIZE
+        ]:
             day = event_at.astimezone(self.tz).date()
             if day != previous_date:
-                lines += ["", day.strftime("%d.%m.%Y")]
+                lines += ["", Bold(day.strftime("%d.%m.%Y"))]
                 previous_date = day
-            lines.append(label)
+            lines.append(Text("• ", field(label, amount)))
         if not events:
             lines += ["", "События не получены."]
-        if len(events) > 35:
-            lines += ["", f"Показано 35 из {len(events)} событий."]
-        lines += ["", f"Проверено бумаг · {min(len(requests), 25)} из {len(requests)}"]
+        lines += ["", Italic(f"Загружено бумаг · {len(tasks) - unavailable} из {len(requests)}")]
         if unavailable:
-            lines.append(f"Ошибок загрузки · {unavailable}")
-        return "\n".join(lines)
+            lines.append(Italic(f"Не ответили вовремя или возникла ошибка · {unavailable}"))
+        arrows = []
+        if page:
+            arrows.append(("←", f"calendar:{filter_by}:{page - 1}"))
+        if page < last_page:
+            arrows.append(("→", f"calendar:{filter_by}:{page + 1}"))
+        if last_page:
+            lines.append(Italic(f"Страница {page + 1} из {last_page + 1}"))
+        rows = [arrows] if arrows else []
+        if unavailable:
+            rows.append([("Повторить загрузку", f"calendar:{filter_by}:{page}")])
+        return as_list(*lines), rows
 
-    async def day_opening(self, at: str, scope: set[str]) -> tuple[str, Payload] | None:
-        today = datetime.now(self.tz).date()
-        midnight = datetime.combine(today, time.min, tzinfo=self.tz).astimezone(UTC)
-        if not scope or timestamp(at) < midnight:
-            return None
-        baseline = await self.store.snapshot_before(midnight.isoformat())
-        if baseline is None:
-            return None
-        start, opening_portfolios = baseline
-        if (
-            midnight - timestamp(start) > timedelta(hours=1)
-            or not scope <= opening_portfolios.keys()
-        ):
-            return None
-        return start, select_portfolios(opening_portfolios, scope)
+    def results(self, portfolios: Payload) -> Text:
+        if not portfolios:
+            return Text()
+        performance = broker_performance(portfolios)
+        lines: list[str | Text] = [
+            Bold("Доходность по данным Т‑Инвестиций"),
+            field("За день", performance.daily_text()),
+        ]
+        if len(portfolios) == 1 and performance.current_percent is not None:
+            lines.append(field("Текущая доходность", format_percent(performance.current_percent)))
+        if len(portfolios) > 1:
+            if performance.daily_amount is None:
+                day_by_account = []
+                for key, snapshot in portfolios.items():
+                    result = broker_performance({key: snapshot})
+                    if result.daily_amount is not None or result.daily_percent is not None:
+                        name = snapshot["account"].get("name") or f"Счёт {key}"
+                        day_by_account.append(field(name, result.daily_text()))
+                if day_by_account:
+                    lines += ["", Bold("За день по доступным счетам"), *day_by_account]
+            accounts = []
+            for key, snapshot in portfolios.items():
+                percent = read_percent(snapshot["portfolio"], "expectedYield")
+                if percent is not None:
+                    name = snapshot["account"].get("name") or f"Счёт {key}"
+                    accounts.append(field(name, format_percent(percent)))
+            if accounts:
+                lines += ["", Bold("Текущая доходность по счетам"), *accounts]
+        lines.append(Italic("API не передаёт денежный итог за всё время."))
+        return as_list(*lines)
 
-    async def results(self, at: str, portfolios: Payload, scope: set[str]) -> str:
-        if not scope:
-            return ""
-        # One consistent upper bound for both periods, even if a sync completes mid-render.
-        ledger = await self.store.operations_through(scope, at)
-        closing = totals(portfolios)["RUB"]
-        funded = frozenset(
-            account for account, row in portfolios.items() if totals({account: row})["RUB"]
-        )
-        lifetime = investment_result(
-            ZERO, closing, ((account, op) for account, _, op in ledger), funded_accounts=funded
-        )
-
-        daily = PeriodResult(None, "нет свежих снимков для сравнения")
-        baseline = await self.day_opening(at, scope)
-        if baseline:
-            start, opening_portfolios = baseline
-            daily = investment_result(
-                totals(opening_portfolios)["RUB"],
-                closing,
-                ((account, op) for account, date, op in ledger if date > start),
-            )
-
-        return (
-            "Финансовый результат · оценка по операциям\n"
-            f"За день · {daily.format()}\n"
-            f"За всё время · {lifetime.format()}"
-        )
-
-    async def render(
-        self, route: str, user: int, message: Message
-    ) -> tuple[str, Buttons] | ChartPage:
+    async def render(self, route: str, user: int, message: Message) -> Page:
         if route == "menu":
-            return "Invest Monitor", MENU
+            return Bold("Invest Monitor"), MENU
         if route == "help":
             return (
                 "Управляйте ботом через кнопки. Отправьте тикер или ISIN для поиска.\n"
@@ -354,27 +396,27 @@ class MonitorBot:
                     "Команды настройки доступны в /help.",
                 ]
             ), []
-        if route.startswith(("card:", "info:")):
-            opening = None
+        if route.startswith(("card:", "info:", "chart:")):
+            at = None
             try:
-                at, positions, scope = await self.current(user)
-                opening = await self.day_opening(at, scope)
+                at, positions, _ = await self.current(user)
             except BrokerError:
                 positions = {}
+            if route.startswith("chart:"):
+                return await self.price_chart(route[6:], positions)
             return await self.security(
                 route[5:],
                 positions,
                 expanded=route.startswith("info:"),
-                opening_portfolios=opening[1] if opening else None,
+                snapshot_at=at,
             )
-        if route.startswith("chart:"):
-            return await self.price_chart(route[6:])
         at, portfolios, scope = await self.current(user)
         if route in {"portfolio", "analytics", "today"}:
-            overview = summary(at, portfolios, self.tz)
-            results = await self.results(at, portfolios, scope)
-            title = {"portfolio": "", "analytics": "Аналитика", "today": "Отчёт за день"}[route]
-            text = "\n\n".join(filter(None, (title, results, overview)))
+            results = self.results(portfolios)
+            title = {"portfolio": "Портфель", "analytics": "Аналитика", "today": "Отчёт за день"}[
+                route
+            ]
+            text = summary(at, portfolios, self.tz, title, results)
             return text, [[("Обновить", "refresh")]] if route == "portfolio" else []
         if route.startswith(("stocks:", "bonds:")):
             name, number = route.split(":", 1)
@@ -393,17 +435,26 @@ class MonitorBot:
             if len(ordered) > (page + 1) * 10:
                 arrows.append(("→", f"{name}:{page + 1}"))
             label = "Акции" if kind == "share" else "Облигации"
-            return f"{label} · {len(ordered)} инструментов", rows + ([arrows] if arrows else [])
+            caption = as_list(Bold(label), Italic(f"Инструментов · {len(ordered)}"))
+            return caption, rows + ([arrows] if arrows else [])
         if route in {"dividends", "coupons"}:
             dividend = route == "dividends"
             ledger = await self.store.ledger(scope)
             value = payment_summary(ledger, "DIVIDEND" if dividend else "COUPON")
             return (
-                f"{'Дивиденды' if dividend else 'Купоны'}\nПо последним 1000 операциям: {value}",
-                [[("Будущие выплаты", "calendar")]],
+                as_list(
+                    Bold("Дивиденды" if dividend else "Купоны"),
+                    "",
+                    field("Получено", value),
+                    Italic("По последним 1000 операциям"),
+                ),
+                [[("Будущие выплаты", f"calendar:{route}:0")]],
             )
         if route == "calendar":
-            return await self.calendar(portfolios), []
+            return await self.calendar(portfolios, "all", 0)
+        if route.startswith("calendar:"):
+            _, filter_by, page_number = route.split(":")
+            return await self.calendar(portfolios, filter_by, int(page_number))
         if route == "settings" or route.startswith("scope:"):
             latest = await self.store.latest()
             available = latest[1] if latest else {}
@@ -437,14 +488,24 @@ class MonitorBot:
         )
         if route in {"week", "month", "year", "history"}:
             points = history_points(history, scope)
-            text = f"Последние {days} дн. · {len(points)} снимков\n{change_text(points)}"
+            text = as_list(
+                Bold("Динамика капитала по снимкам бота"),
+                Italic(f"Последние {days} дн. · {len(points)} снимков"),
+                "",
+                change_text(points),
+            )
             if route == "history":
-                results = await self.results(at, portfolios, scope)
+                results = self.results(portfolios)
                 if results:
-                    text = f"{results}\n\n{text}"
+                    text = as_list(results, "", text)
                 if points:
                     image = await asyncio.to_thread(
-                        chart_bytes, [p[0] for p in points], [p[1] for p in points], "Капитал, RUB"
+                        chart_bytes,
+                        [p[0].astimezone(self.tz) for p in points],
+                        [p[1] for p in points],
+                        "Капитал портфеля",
+                        "₽",
+                        series="Снимки бота",
                     )
                     return ChartPage(text, [], image)
             return text, []
@@ -461,37 +522,94 @@ class MonitorBot:
             return "Экспорт включает последние 1000 операций и снимки за 90 дней.", []
         return "Выберите раздел.", MENU
 
-    async def price_chart(self, uid: str) -> tuple[str, Buttons] | ChartPage:
-        end = datetime.now(UTC)
-        response = await self.broker.read(
-            MARKET,
-            "GetCandles",
-            {
-                "instrumentId": uid,
-                "from": (end - timedelta(days=90)).isoformat(),
-                "to": end.isoformat(),
-                "interval": "CANDLE_INTERVAL_DAY",
-            },
-        )
-        candles = sorted(
-            (
-                c
-                for c in response.get("candles", [])
-                if c.get("isComplete") and c.get("close") and c.get("time")
-            ),
-            key=lambda c: c["time"],
-        )
+    async def price_chart(self, uid: str, portfolios: Payload) -> Page:
         rows = [[("Карточка", "card:" + uid)]]
+        instrument = next(
+            (
+                p["instrument"]
+                for _, p in position_items(portfolios)
+                if p.get("instrumentUid") == uid and p.get("instrument")
+            ),
+            None,
+        )
+        if instrument is None:
+            candles, metadata = await asyncio.gather(
+                self.market.candles(uid), self.market.instrument(uid), return_exceptions=True
+            )
+            if isinstance(candles, BaseException):
+                raise candles
+            instrument = {} if isinstance(metadata, BaseException) else metadata
+        else:
+            candles = await self.market.candles(uid)
         if not candles:
             return "Завершённых свечей за период нет.", rows
 
+        title = instrument_label(instrument, "График цены")
+        unit = (
+            "%"
+            if instrument.get("instrumentType") == "bond"
+            else instrument.get("currency", "").upper()
+        )
         image = await asyncio.to_thread(
             chart_bytes,
-            [timestamp(c["time"]) for c in candles],
+            [timestamp(c["time"]).astimezone(self.tz) for c in candles],
             [quotation(c["close"]) for c in candles],
-            "Цена в единицах котировки",
+            title,
+            unit,
+            series="Закрытие дня",
         )
-        return ChartPage("График цены · дневные свечи за 90 дней", rows, image)
+        return ChartPage(as_list(Bold(title), Italic("Дневные свечи за 90 дней")), rows, image)
+
+    async def callback_page(self, query: CallbackQuery, message: Message, route: str) -> None:
+        key = (message.chat.id, message.message_id)
+        if key in self.opening_pages:
+            await query.answer("Эта страница уже загружается…")
+            return
+        self.opening_pages.add(key)
+        try:
+            section = route.split(":", 1)[0]
+            loading = {
+                "calendar": "Загружаю календарь выплат…",
+                "card": "Открываю карточку…",
+                "info": "Загружаю реквизиты бумаги…",
+                "chart": "Строю график цены…",
+                "history": "Строю график портфеля…",
+                "portfolio": "Открываю портфель…",
+                "analytics": "Загружаю аналитику…",
+                "today": "Собираю отчёт за день…",
+                "refresh": "Обновляю данные портфеля…",
+            }.get(section)
+            await query.answer(loading)
+            task = asyncio.create_task(self.render(route, query.from_user.id, message))
+            try:
+                if loading:
+                    done, _ = await asyncio.wait((task,), timeout=0.35)
+                    if not done:
+                        try:
+                            if message.photo:
+                                await message.edit_caption(**Bold(loading).as_caption_kwargs())
+                            else:
+                                await message.edit_text(**Bold(loading).as_kwargs())
+                        except TelegramAPIError:
+                            LOG.debug("Не удалось показать состояние загрузки")
+                page = await task
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("Обработка запроса прервана (%s)", type(error).__name__)
+                detail = str(error) if isinstance(error, BrokerError) else "Попробуйте ещё раз."
+                page = (as_list(Bold("Раздел недоступен"), detail), [[("Повторить", route)]])
+                if route == "menu":
+                    page = (page[0], MENU)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            try:
+                await show_page(message, page, route, editing=True)
+            except TelegramBadRequest as error:
+                if "message is not modified" not in error.message:
+                    raise
+        finally:
+            self.opening_pages.discard(key)
 
     def router(self) -> Router:
         router = Router()
@@ -563,7 +681,7 @@ class MonitorBot:
                 await clear_alerts(self.store, user)
                 await message.answer("Правила отключены.")
                 return
-            page: tuple[str, Buttons] | ChartPage
+            page: Page
             if route == "position" and len(parts) > 1:
                 page = await self.search(parts[1])
             else:
@@ -579,19 +697,14 @@ class MonitorBot:
         @router.callback_query(
             F.data.regexp(
                 r"^(menu|portfolio|refresh|(?:stocks|bonds):[0-9]{1,6}|(?:card|info|chart|scope):"
-                r"[A-Za-z0-9_-]{1,58}|dividends|coupons|calendar|history|analytics|search|"
+                r"[A-Za-z0-9_-]{1,58}|dividends|coupons|calendar(?::(?:all|coupons|dividends):[0-9]{1,3})?|"
+                r"history|analytics|search|"
                 r"alerts|reports|today|week|month|year|csv|xlsx|settings)$"
             )
         )
         async def callback(query: CallbackQuery) -> None:
             assert isinstance(query.message, Message) and query.data
-            await query.answer()
-            page = await self.render(query.data, query.from_user.id, query.message)
-            try:
-                await show_page(query.message, page, query.data, editing=True)
-            except TelegramBadRequest as error:
-                if "message is not modified" not in error.message:
-                    raise
+            await self.callback_page(query, query.message, query.data)
 
         @router.message(F.text & ~F.text.startswith("/"))
         async def search_message(message: Message) -> None:

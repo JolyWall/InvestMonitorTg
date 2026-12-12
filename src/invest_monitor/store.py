@@ -204,26 +204,6 @@ class Store:
                 for row in await conn.execute(query.order_by(snapshots.c.captured_at))
             ]
 
-    async def snapshot_before(self, cutoff: str) -> tuple[str, Payload] | None:
-        query = (
-            select(snapshots)
-            .where(snapshots.c.captured_at <= cutoff)
-            .order_by(snapshots.c.captured_at.desc())
-            .limit(1)
-        )
-        async with self.engine.connect() as conn:
-            row = (await conn.execute(query)).first()
-            return (row.captured_at, row.data) if row else None
-
-    async def operations_through(self, ids: set[str], at: str) -> list[tuple[str, str, Payload]]:
-        query = select(operations).where(
-            operations.c.account_id.in_(ids), operations.c.occurred_at <= at
-        )
-        async with self.engine.connect() as conn:
-            return [
-                (row.account_id, row.occurred_at, row.data) for row in await conn.execute(query)
-            ]
-
     async def ledger(self, ids: set[str], limit: int = 1000) -> list[tuple[str, Payload]]:
         async with self.engine.connect() as conn:
             return [
