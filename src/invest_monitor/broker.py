@@ -1,7 +1,9 @@
 import asyncio
 import random
+import ssl
 from collections.abc import AsyncIterator
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol, cast
 
 import aiohttp
@@ -32,6 +34,16 @@ METHODS = frozenset(
         (MARKET, "GetCandles"),
     }
 )
+
+
+def broker_session(ca_file: Path | None) -> aiohttp.ClientSession:
+    if ca_file is None:
+        return aiohttp.ClientSession(trust_env=True)
+
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=ca_file)
+    # A custom CA must never be used to authenticate an HTTPS proxy.
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context), trust_env=False)
 
 
 class BrokerError(Exception):

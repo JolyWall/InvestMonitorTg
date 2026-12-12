@@ -6,11 +6,12 @@ from collections.abc import Awaitable, Callable
 
 import aiohttp
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
 from pydantic import ValidationError
 from sqlalchemy import text
 
 from .bot import MonitorBot
-from .broker import TInvest
+from .broker import TInvest, broker_session
 from .config import Settings
 from .delivery import deliver_one, recover
 from .notify import evaluate_alerts
@@ -19,6 +20,15 @@ from .store import Store, engine_for
 from .sync import Synchronizer
 
 LOG = logging.getLogger(__name__)
+
+
+class EnvironmentSession(AiohttpSession):
+    """Use the host's HTTPS proxy and system CA bundle for Telegram."""
+
+    async def create_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(trust_env=True)
+        return self._session
 
 
 async def repeat(name: str, interval: int, job: Callable[[], Awaitable[None]]) -> None:
@@ -49,8 +59,10 @@ async def run_locked(settings: Settings) -> None:
                 raise RuntimeError("Требуется применение миграций")
         store = Store(engine)
         await recover(store)
-        bot = Bot(settings.telegram_bot_token.get_secret_value())
-        async with bot.context(), aiohttp.ClientSession(trust_env=True) as session:
+        bot = Bot(settings.telegram_bot_token.get_secret_value(), session=EnvironmentSession())
+        async with bot.context(), broker_session(settings.tinvest_ca_file) as session:
+            await bot.get_me(request_timeout=15)
+            LOG.info("Telegram подключён. Отправьте боту /start в личном чате.")
             broker = TInvest(session, settings.tinvest_token.get_secret_value())
             sync = Synchronizer(broker, store, settings.operation_overlap_days)
             dp = Dispatcher()

@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr
     tinvest_token: SecretStr
+    tinvest_ca_file: Path | None = None
     allowed_telegram_user_ids: set[int] = Field(min_length=1)
     default_account_ids: set[str] = Field(default_factory=set)
     database_path: Path = Path("data/invest_monitor.db")
