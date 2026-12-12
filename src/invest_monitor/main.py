@@ -2,22 +2,25 @@ import asyncio
 import fcntl
 import logging
 import os
-from collections.abc import Awaitable, Callable
 
 import aiohttp
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiohttp import web
 from pydantic import ValidationError
 from sqlalchemy import text
 
 from .bot import MonitorBot
 from .broker import TInvest, broker_session
 from .config import Settings
-from .delivery import deliver_one, recover
-from .notify import evaluate_alerts
-from .reports import schedule_reports
-from .store import Store, engine_for
+from .delivery import recover
+from .invitations import InvitationRegistry
+from .onboarding_bot import invitation_router
+from .onboarding_web import onboarding_app
+from .runtime import repeat, start_workers, stop_workers
+from .store import SCHEMA_VERSION, Store, engine_for
 from .sync import Synchronizer
+from .tenants import TenantManager
 
 LOG = logging.getLogger(__name__)
 
@@ -29,15 +32,6 @@ class EnvironmentSession(AiohttpSession):
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(trust_env=True)
         return self._session
-
-
-async def repeat(name: str, interval: int, job: Callable[[], Awaitable[None]]) -> None:
-    while True:
-        try:
-            await job()
-        except Exception as error:  # noqa: BLE001
-            LOG.warning("Задача %s прервана (%s)", name, type(error).__name__)
-        await asyncio.sleep(interval)
 
 
 async def run(settings: Settings) -> None:
@@ -55,7 +49,7 @@ async def run_locked(settings: Settings) -> None:
             version = (
                 await conn.execute(text("SELECT version_num FROM alembic_version"))
             ).scalar_one()
-            if version != "0001":
+            if version != SCHEMA_VERSION:
                 raise RuntimeError("Требуется применение миграций")
         store = Store(engine)
         await recover(store)
@@ -65,46 +59,58 @@ async def run_locked(settings: Settings) -> None:
             LOG.info("Telegram подключён. Отправьте боту /start в личном чате.")
             broker = TInvest(session, settings.tinvest_token.get_secret_value())
             sync = Synchronizer(broker, store, settings.operation_overlap_days)
-            dp = Dispatcher()
-            dp.include_router(MonitorBot(store, broker, sync, settings).router())
-
-            async def monitor_reports() -> None:
-                async with asyncio.timeout(90):
-                    await schedule_reports(store, broker, settings)
-
-            async def monitor_alerts() -> None:
-                async with asyncio.timeout(90):
-                    await evaluate_alerts(store, broker, settings.allowed_telegram_user_ids)
-
-            async def send(user: int, message: str) -> None:
-                await bot.send_message(user, message, request_timeout=20)
-
-            async def drain() -> None:
-                for _ in range(10):
-                    if not await deliver_one(store, send, settings.allowed_telegram_user_ids):
-                        break
-
-            workers = [
-                asyncio.create_task(
-                    repeat("синхронизация", settings.sync_interval_seconds, sync.refresh)
-                ),
-                asyncio.create_task(repeat("отчёты", 300, monitor_reports)),
-                asyncio.create_task(repeat("уведомления", 60, monitor_alerts)),
-                asyncio.create_task(repeat("доставка", 5, drain)),
-            ]
-            try:
-                await dp.start_polling(
-                    bot,
-                    allowed_updates=["message", "callback_query"],
-                    close_bot_session=False,
-                    tasks_concurrency_limit=10,
-                )
-            finally:
-                for worker in workers:
-                    worker.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
+            owner = MonitorBot(store, broker, sync, settings)
+            await serve(bot, owner, settings)
     finally:
         await engine.dispose()
+
+
+async def serve(bot: Bot, owner: MonitorBot, settings: Settings) -> None:
+    dp = Dispatcher()
+    sync_slots = asyncio.Semaphore(2)
+
+    async def send(user: int, message: str) -> None:
+        await bot.send_message(user, message, request_timeout=20)
+
+    registry_engine = None
+    manager = None
+    runner = None
+    workers: list[asyncio.Task[None]] = []
+    try:
+        if settings.onboarding_public_url and settings.onboarding_key is not None:
+            registry_engine = engine_for(settings.database_path.parent / "invitations.db")
+            registry = InvitationRegistry(
+                registry_engine, settings.onboarding_key.get_secret_value()
+            )
+            await registry.initialize()
+            manager = TenantManager(owner, settings, registry, send, sync_slots)
+            await manager.load()
+            dp.include_router(
+                invitation_router(
+                    manager, settings.onboarding_public_url, settings.allowed_telegram_user_ids
+                )
+            )
+            app = onboarding_app(registry, settings.onboarding_public_url, manager.validate)
+            runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+            await runner.setup()
+            await web.TCPSite(runner, "127.0.0.1", settings.onboarding_port).start()
+            workers.append(asyncio.create_task(repeat("срок приглашений", 60, registry.expire)))
+        dp.include_router(owner.router(manager.resolve if manager is not None else None))
+        workers.extend(start_workers(owner, settings, send, sync_slots))
+        await dp.start_polling(
+            bot,
+            allowed_updates=["message", "callback_query"],
+            close_bot_session=False,
+            tasks_concurrency_limit=10,
+        )
+    finally:
+        if runner is not None:
+            await runner.cleanup()
+        await stop_workers(workers)
+        if manager is not None:
+            await manager.close()
+        if registry_engine is not None:
+            await registry_engine.dispose()
 
 
 def main() -> None:

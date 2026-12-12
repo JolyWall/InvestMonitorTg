@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.sqlite import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
+from .config import ReportMode
 from .domain import Payload, timestamp
+
+SCHEMA_VERSION = "0002"
 
 metadata = MetaData()
 accounts = Table(
@@ -77,6 +81,15 @@ preferences = Table(
     Column("user_id", Integer, primary_key=True),
     Column("scope", JSON, nullable=False),
 )
+daily_report_settings = Table(
+    "daily_report_settings",
+    metadata,
+    Column("user_id", Integer, primary_key=True),
+    Column("mode", String, nullable=False),
+    Column("local_time", String, nullable=False),
+    Column("changed_at", String, nullable=False),
+)
+
 alerts = Table(
     "alerts",
     metadata,
@@ -87,6 +100,13 @@ alerts = Table(
     Column("triggered", Boolean, nullable=False),
     Column("last_observed_at", String, nullable=True),
 )
+
+
+@dataclass(frozen=True)
+class DailyReportRule:
+    mode: ReportMode
+    local_time: str
+    changed_at: str | None = None
 
 
 def engine_for(path: Path) -> AsyncEngine:
@@ -230,3 +250,40 @@ class Store:
             await write_rows(
                 conn, preferences, [{"user_id": user_id, "scope": sorted(scope)}], ("scope",)
             )
+
+    async def daily_reports(self, users: set[int]) -> dict[int, DailyReportRule]:
+        async with self.engine.connect() as conn:
+            rows = await conn.execute(
+                select(daily_report_settings).where(daily_report_settings.c.user_id.in_(users))
+            )
+            return {
+                row.user_id: DailyReportRule(row.mode, row.local_time, row.changed_at)
+                for row in rows
+            }
+
+    async def save_daily_report(self, user: int, mode: ReportMode, local_time: str) -> None:
+        statement = upsert(daily_report_settings).values(
+            user_id=user, mode=mode, local_time=local_time, changed_at=datetime.now(UTC).isoformat()
+        )
+        async with self.engine.begin() as conn:
+            result = await conn.execute(
+                statement.on_conflict_do_update(
+                    index_elements=["user_id"],
+                    set_={
+                        field: statement.excluded[field]
+                        for field in ("mode", "local_time", "changed_at")
+                    },
+                    where=(daily_report_settings.c.mode != mode)
+                    | (daily_report_settings.c.local_time != local_time),
+                ).returning(daily_report_settings.c.user_id)
+            )
+            if result.scalar_one_or_none() is not None:
+                await conn.execute(
+                    update(outbox)
+                    .where(
+                        outbox.c.user_id == user,
+                        outbox.c.state.in_(["pending", "retry"]),
+                        outbox.c.key.endswith(":daily"),
+                    )
+                    .values(state="cancelled")
+                )

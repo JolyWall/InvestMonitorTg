@@ -8,10 +8,10 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
-from sqlalchemy import select, update
+from sqlalchemy import literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 
-from .store import Store, outbox
+from .store import Store, daily_report_settings, outbox
 
 
 async def enqueue(store: Store, key: str, user_id: int, text: str, due_at: datetime) -> None:
@@ -27,6 +27,38 @@ async def enqueue(store: Store, key: str, user_id: int, text: str, due_at: datet
                 attempts=0,
             )
             .on_conflict_do_nothing()
+        )
+
+
+async def enqueue_daily(
+    store: Store, key: str, user: int, text: str, due_at: datetime, changed_at: str | None
+) -> None:
+    # A preference change may occur while the scheduler awaits quotes.
+    saved = select(daily_report_settings.c.changed_at).where(
+        daily_report_settings.c.user_id == user
+    )
+    valid = ~saved.exists() if changed_at is None else saved.scalar_subquery() == changed_at
+    data = select(
+        literal(key),
+        literal(user),
+        literal(text),
+        literal("pending"),
+        literal(due_at.isoformat()),
+        literal(0),
+    ).where(valid)
+    statement = insert(outbox).from_select(
+        ["key", "user_id", "text", "state", "due_at", "attempts"], data
+    )
+    async with store.engine.begin() as conn:
+        await conn.execute(
+            statement.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    name: statement.excluded[name]
+                    for name in ("text", "state", "due_at", "attempts")
+                },
+                where=outbox.c.state == "cancelled",
+            )
         )
 
 

@@ -6,6 +6,21 @@ from .domain import Money, Payload, quotation, timestamp
 from .store import Store
 
 
+async def available_accounts(broker: Broker) -> list[Payload]:
+    listed = (await broker.read(USERS, "GetAccounts", {})).get("accounts", [])
+    if any(a.get("accessLevel") == "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS" for a in listed):
+        raise BrokerError("Требуется токен с правами только на чтение")
+    selected = [
+        a
+        for a in listed
+        if a.get("accessLevel") == "ACCOUNT_ACCESS_LEVEL_READ_ONLY"
+        and a.get("status") == "ACCOUNT_STATUS_OPEN"
+    ]
+    if not selected:
+        raise BrokerError("Доступных открытых счетов с правами на чтение нет")
+    return selected
+
+
 class Synchronizer:
     def __init__(self, broker: Broker, store: Store, overlap_days: int = 14) -> None:
         self.broker = broker
@@ -22,17 +37,7 @@ class Synchronizer:
 
     async def _refresh(self) -> None:
         at = datetime.now(UTC)
-        listed = (await self.broker.read(USERS, "GetAccounts", {})).get("accounts", [])
-        if any(a.get("accessLevel") == "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS" for a in listed):
-            raise BrokerError("Требуется токен с правами только на чтение")
-        selected = [
-            a
-            for a in listed
-            if a.get("accessLevel") == "ACCOUNT_ACCESS_LEVEL_READ_ONLY"
-            and a.get("status") == "ACCOUNT_STATUS_OPEN"
-        ]
-        if not selected:
-            raise BrokerError("Доступных открытых счетов с правами на чтение нет")
+        selected = await available_accounts(self.broker)
         previous = await self.store.checkpoint_map()
         cached = await self.store.instruments()
         portfolios: Payload = {}

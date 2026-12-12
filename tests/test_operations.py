@@ -81,7 +81,7 @@ def test_backup_restore(database, tmp_path) -> None:
     copy_database(database, backup)
     copy_database(backup, restored)
     with closing(sqlite3.connect(restored)) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchone() == ("0001",)
+        assert conn.execute("select version_num from alembic_version").fetchone() == ("0002",)
     with pytest.raises(FileExistsError):
         copy_database(database, restored)
 

@@ -1,10 +1,11 @@
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, F, Router
@@ -23,14 +24,15 @@ from aiogram.utils.formatting import Bold, Italic, Text, as_list
 
 from .broker import INSTRUMENTS, Broker, BrokerError
 from .charts import chart_bytes
-from .config import Settings
+from .config import REPORT_TIME_PATTERN, ReportMode, Settings
 from .delivery import state_counts
 from .domain import Money, Payload, quotation, timestamp
 from .exports import csv_bytes, sheets, xlsx_bytes
 from .market_pages import MarketPages
 from .notify import clear_alerts, get_alerts, save_alert
 from .performance import broker_performance, format_percent, read_percent
-from .store import Store
+from .reports import DEFAULT_EXCHANGE, REPORT_MODE_LABELS, daily_overview, default_daily_report
+from .store import DailyReportRule, Store
 from .sync import Synchronizer
 from .views import (
     card,
@@ -123,8 +125,16 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
 
 
 class PrivateAccess(BaseMiddleware):
-    def __init__(self, users: set[int]) -> None:
+    def __init__(
+        self,
+        users: set[int],
+        resolver: Callable[[int], "MonitorBot | None"] | None = None,
+        *,
+        invitations: bool = False,
+    ) -> None:
         self.users = users
+        self.resolver = resolver
+        self.invitations = invitations
 
     async def __call__(
         self,
@@ -138,8 +148,31 @@ class PrivateAccess(BaseMiddleware):
             message, user = event.message, event.from_user
         else:
             return None
-        if not user or user.id not in self.users or message.chat.type != "private":
+        if not user or message.chat.type != "private":
             return None
+        profile = self.resolver(user.id) if self.resolver is not None else None
+        if self.resolver is not None and profile is None:
+            command = (message.text or "").split(maxsplit=1)
+            if (
+                self.invitations
+                and isinstance(event, Message)
+                and command
+                and (command[0].split("@", 1)[0].casefold() == "/start")
+            ):
+                await message.answer(
+                    f"Доступ по приглашению. Ваш Telegram ID: {user.id}. "
+                    "После приглашения отправьте /connect."
+                )
+            elif self.invitations and isinstance(event, CallbackQuery):
+                await event.answer("Подключите портфель через /connect.")
+            return None
+        if self.resolver is None and user.id not in self.users:
+            return None
+        task = asyncio.current_task()
+        if profile is not None:
+            data["profile"] = profile
+            if task is not None:
+                profile.handlers.add(task)
         try:
             return await handler(event, data)
         except Exception as error:  # noqa: BLE001
@@ -150,6 +183,9 @@ class PrivateAccess(BaseMiddleware):
                 else "Данные временно недоступны. Попробуйте позже."
             )
             return None
+        finally:
+            if profile is not None and task is not None:
+                profile.handlers.discard(task)
 
 
 class MonitorBot:
@@ -159,6 +195,7 @@ class MonitorBot:
         self.store = store
         self.broker = broker
         self.market = MarketPages(broker)
+        self.handlers: set[asyncio.Task[Any]] = set()
         self.opening_pages: set[tuple[int, int]] = set()
         self.sync = sync
         self.settings = settings
@@ -361,6 +398,69 @@ class MonitorBot:
         lines.append(Italic("API не передаёт денежный итог за всё время."))
         return as_list(*lines)
 
+    async def daily_rule(self, user: int) -> DailyReportRule:
+        saved = await self.store.daily_reports({user})
+        return saved.get(user, default_daily_report(self.settings))
+
+    def daily_label(self, rule: DailyReportRule) -> str:
+        title = REPORT_MODE_LABELS[rule.mode]
+        if rule.mode == "fixed":
+            return f"{rule.local_time} · {self.tz.key}"
+        if rule.mode == "off":
+            return title
+        return f"{title} · задержка {self.settings.report_delay_minutes} мин."
+
+    async def daily_settings(self, route: str, user: int) -> Page:
+        rule = await self.daily_rule(user)
+        if route == "daily:preview":
+            at, portfolios, scope = await self.current(user)
+            if not scope:
+                return "В выбранной группе нет доступных счетов.", [[("Назад", "daily")]]
+            preview = daily_overview(
+                at, portfolios, self.tz, hide_amounts=self.settings.hide_report_amounts
+            )
+            return as_list(Bold("Пример ежедневной сводки"), "", preview), [[("Назад", "daily")]]
+        if route == "daily:times":
+            times = sorted({rule.local_time, "19:15", "20:00", "21:00", "22:00", "23:55"})
+            buttons = [(value, "daily:time:" + value.replace(":", "")) for value in times]
+            rows = [buttons[index : index + 3] for index in range(0, len(buttons), 3)]
+            text = as_list(
+                Bold("Время сводки"),
+                field("Часовой пояс", self.tz.key),
+                "",
+                "Выберите время. Для любого другого времени отправьте команду /reporttime 20:30.",
+            )
+            return text, [*rows, [("Назад", "daily")]]
+
+        if route.startswith("daily:time:"):
+            value = route.rsplit(":", 1)[1]
+            local_time = f"{value[:2]}:{value[2:]}"
+            if not re.fullmatch(REPORT_TIME_PATTERN, local_time):
+                return "Некорректное время.", [[("Назад", "daily:times")]]
+            await self.store.save_daily_report(user, "fixed", local_time)
+            rule = DailyReportRule("fixed", local_time)
+        elif route.startswith("daily:mode:"):
+            selected = route.rsplit(":", 1)[1]
+            if selected in {"off", "main", "evening", "both"}:
+                mode = cast(ReportMode, selected)
+                await self.store.save_daily_report(user, mode, rule.local_time)
+                rule = DailyReportRule(mode, rule.local_time)
+
+        text = as_list(
+            Bold("Ежедневная сводка"),
+            field("Отправка", self.daily_label(rule)),
+            field("Биржа", self.settings.report_exchange or DEFAULT_EXCHANGE),
+            "",
+            "В торговые дни бот присылает итог по выбранным счетам и результат по бумагам.",
+        )
+        return text, [
+            [("После основной сессии", "daily:mode:main")],
+            [("После вечерней", "daily:mode:evening"), ("После обеих", "daily:mode:both")],
+            [("В своё время", "daily:times"), ("Выключить", "daily:mode:off")],
+            [("Пример сводки", "daily:preview")],
+            [("Назад", "alerts")],
+        ]
+
     async def render(self, route: str, user: int, message: Message) -> Page:
         if route == "menu":
             return Bold("Invest Monitor"), MENU
@@ -387,15 +487,21 @@ class MonitorBot:
                 [("CSV", "csv"), ("XLSX", "xlsx")],
             ]
         if route == "alerts":
+            rule = await self.daily_rule(user)
             rules = await get_alerts(self.store, {user})
-            return "\n".join(
-                [
-                    "Активные ценовые пороги",
-                    *(f"{r.uid} · {r.direction} · {r.threshold}" for r in rules),
-                    *([] if rules else ["Правил нет."]),
-                    "Команды настройки доступны в /help.",
-                ]
-            ), []
+            lines = [
+                Bold("Уведомления"),
+                "",
+                field("Ежедневная сводка", self.daily_label(rule)),
+                "",
+                Bold("Ценовые пороги"),
+                *(f"{r.uid} · {r.direction} · {r.threshold}" for r in rules),
+                *([] if rules else ["Правил нет."]),
+                Italic("Команды для ценовых порогов доступны в /help."),
+            ]
+            return as_list(*lines), [[("Ежедневная сводка", "daily")]]
+        if route == "daily" or route.startswith("daily:"):
+            return await self.daily_settings(route, user)
         if route.startswith(("card:", "info:", "chart:")):
             at = None
             try:
@@ -611,9 +717,16 @@ class MonitorBot:
         finally:
             self.opening_pages.discard(key)
 
-    def router(self) -> Router:
+    def owner_profile(self, user_id: int) -> "MonitorBot | None":
+        return self if user_id in self.settings.allowed_telegram_user_ids else None
+
+    def router(self, resolver: Callable[[int], "MonitorBot | None"] | None = None) -> Router:
         router = Router()
-        access = PrivateAccess(self.settings.allowed_telegram_user_ids)
+        access = PrivateAccess(
+            self.settings.allowed_telegram_user_ids,
+            resolver if resolver is not None else self.owner_profile,
+            invitations=resolver is not None,
+        )
         router.message.outer_middleware(access)
         router.callback_query.outer_middleware(access)
         commands = [
@@ -639,14 +752,27 @@ class MonitorBot:
             "help",
             "alert",
             "clearalerts",
+            "reporttime",
         ]
 
         @router.message(Command(*commands))
-        async def command(message: Message) -> None:
+        async def command(message: Message, profile: "MonitorBot") -> None:
             assert message.from_user and message.text
             parts = message.text.split(maxsplit=1)
             route = parts[0][1:].split("@", 1)[0]
             user = message.from_user.id
+            if route == "reporttime":
+                local_time = parts[1].strip() if len(parts) == 2 else ""
+                if not re.fullmatch(REPORT_TIME_PATTERN, local_time):
+                    await message.answer(
+                        f"Формат: /reporttime 20:30. Часовой пояс: {profile.tz.key}."
+                    )
+                    return
+                schedule_page = await profile.daily_settings(
+                    "daily:time:" + local_time.replace(":", ""), user
+                )
+                await show_page(message, schedule_page, "daily", editing=False)
+                return
             if route == "alert":
                 args = parts[1].split() if len(parts) == 2 else []
                 try:
@@ -663,7 +789,7 @@ class MonitorBot:
                 except (ValueError, InvalidOperation):
                     await message.answer("Формат: /alert UID above 100.50")
                     return
-                item = await self.broker.read(
+                item = await profile.broker.read(
                     INSTRUMENTS,
                     "GetInstrumentBy",
                     {
@@ -674,16 +800,16 @@ class MonitorBot:
                 if item.get("instrument", {}).get("uid") != uid:
                     await message.answer("Инструмент не найден.")
                     return
-                await save_alert(self.store, user, uid, direction, threshold)
+                await save_alert(profile.store, user, uid, direction, threshold)
                 await message.answer("Одноразовый ценовой порог сохранён.")
                 return
             if route == "clearalerts":
-                await clear_alerts(self.store, user)
+                await clear_alerts(profile.store, user)
                 await message.answer("Правила отключены.")
                 return
             page: Page
             if route == "position" and len(parts) > 1:
-                page = await self.search(parts[1])
+                page = await profile.search(parts[1])
             else:
                 route = {
                     "start": "menu",
@@ -691,7 +817,7 @@ class MonitorBot:
                     "bonds": "bonds:0",
                     "position": "search",
                 }.get(route, route)
-                page = await self.render(route, user, message)
+                page = await profile.render(route, user, message)
             await show_page(message, page, route, editing=False)
 
         @router.callback_query(
@@ -699,16 +825,17 @@ class MonitorBot:
                 r"^(menu|portfolio|refresh|(?:stocks|bonds):[0-9]{1,6}|(?:card|info|chart|scope):"
                 r"[A-Za-z0-9_-]{1,58}|dividends|coupons|calendar(?::(?:all|coupons|dividends):[0-9]{1,3})?|"
                 r"history|analytics|search|"
+                r"daily(?::(?:times|preview|mode:(?:off|main|evening|both)|time:[0-9]{4}))?|"
                 r"alerts|reports|today|week|month|year|csv|xlsx|settings)$"
             )
         )
-        async def callback(query: CallbackQuery) -> None:
+        async def callback(query: CallbackQuery, profile: "MonitorBot") -> None:
             assert isinstance(query.message, Message) and query.data
-            await self.callback_page(query, query.message, query.data)
+            await profile.callback_page(query, query.message, query.data)
 
         @router.message(F.text & ~F.text.startswith("/"))
-        async def search_message(message: Message) -> None:
-            text, rows = await self.search(message.text or "")
+        async def search_message(message: Message, profile: "MonitorBot") -> None:
+            text, rows = await profile.search(message.text or "")
             await message.answer(text, reply_markup=keyboard(rows + [[("Главное меню", "menu")]]))
 
         return router

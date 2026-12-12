@@ -32,4 +32,8 @@ async def run() -> None:
 
 if context.is_offline_mode():
     raise RuntimeError("Используйте миграцию с подключением к SQLite")
-asyncio.run(run())
+connection = context.config.attributes.get("connection")
+if connection is not None:
+    migrate(connection)
+else:
+    asyncio.run(run())
