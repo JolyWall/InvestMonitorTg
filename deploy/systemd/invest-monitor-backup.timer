@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Invest Monitor SQLite backup
+
+[Timer]
+OnCalendar=*-*-* 03:30 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Create verified Invest Monitor SQLite backup
+ConditionPathExists=/var/lib/invest-monitor/invest_monitor.db
+
+[Service]
+Type=oneshot
+User=invest-monitor
+Group=invest-monitor
+WorkingDirectory=/opt/invest-monitor
+ExecStart=/opt/invest-monitor/.venv/bin/python -m invest_monitor.backup /var/lib/invest-monitor/invest_monitor.db /var/lib/invest-monitor/backups --timestamped
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/invest-monitor
