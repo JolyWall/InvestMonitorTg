@@ -147,4 +147,4 @@ async def test_alert_is_queued_only_once(store: Store) -> None:
     async with store.engine.connect() as conn:
         item = (await conn.execute(select(outbox))).one()
         assert item.user_id == 7
-        assert "100.500000000" in item.text
+        assert "Последняя сделка · 100.5" in item.text

@@ -150,11 +150,12 @@ class Store:
                 for row in await conn.execute(select(checkpoints))
             }
 
-    async def instruments(self) -> dict[str, tuple[str, Payload]]:
+    async def instruments(self, uids: set[str] | None = None) -> dict[str, tuple[str, Payload]]:
+        query = select(instruments)
+        if uids is not None:
+            query = query.where(instruments.c.uid.in_(uids))
         async with self.engine.connect() as conn:
-            return {
-                row.uid: (row.seen_at, row.data) for row in await conn.execute(select(instruments))
-            }
+            return {row.uid: (row.seen_at, row.data) for row in await conn.execute(query)}
 
     async def save_sync(
         self,

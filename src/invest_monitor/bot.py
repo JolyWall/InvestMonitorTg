@@ -4,7 +4,8 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from time import monotonic
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,7 @@ from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
@@ -29,7 +31,15 @@ from .delivery import state_counts
 from .domain import Money, Payload, quotation, timestamp
 from .exports import csv_bytes, sheets, xlsx_bytes
 from .market_pages import MarketPages
-from .notify import clear_alerts, get_alerts, save_alert
+from .notify import (
+    AlertDirection,
+    clear_alerts,
+    get_alerts,
+    parse_threshold,
+    price_unit,
+    remove_alert,
+    save_alert,
+)
 from .performance import broker_performance, format_percent, read_percent
 from .reports import DEFAULT_EXCHANGE, REPORT_MODE_LABELS, daily_overview, default_daily_report
 from .store import DailyReportRule, Store
@@ -37,6 +47,7 @@ from .sync import Synchronizer
 from .views import (
     card,
     change_text,
+    compact_number,
     field,
     history_points,
     instrument_label,
@@ -63,6 +74,17 @@ MENU = [
 Buttons = list[list[tuple[str, str]]]
 MessageText = str | Text
 CALENDAR_PAGE_SIZE = 8
+ALERT_PAGE_SIZE = 8
+ALERT_DIRECTIONS: dict[str, AlertDirection] = {"a": "above", "b": "below"}
+ALERT_UID = r"[A-Za-z0-9_-]{1,48}"
+
+
+@dataclass(frozen=True)
+class AlertInput:
+    instrument: Payload
+    direction: AlertDirection
+    message_id: int
+    expires_at: float
 
 
 @dataclass(frozen=True)
@@ -195,6 +217,7 @@ class MonitorBot:
         self.store = store
         self.broker = broker
         self.market = MarketPages(broker)
+        self.alert_inputs: dict[int, AlertInput] = {}
         self.handlers: set[asyncio.Task[Any]] = set()
         self.opening_pages: set[tuple[int, int]] = set()
         self.sync = sync
@@ -292,6 +315,11 @@ class MonitorBot:
                 ("Кратко", "card:" + uid) if expanded else ("Подробнее", "info:" + uid),
                 ("График цен", "chart:" + uid),
             ],
+            *(
+                [[("Оповещение о цене", "level:paper:" + uid)]]
+                if re.fullmatch(ALERT_UID, uid)
+                else []
+            ),
             [("Назад", "bonds:0" if kind == "bond" else "stocks:0")],
         ]
 
@@ -398,6 +426,165 @@ class MonitorBot:
         lines.append(Italic("API не передаёт денежный итог за всё время."))
         return as_list(*lines)
 
+    async def alert_instrument(self, uid: str) -> Payload:
+        cached = await self.store.instruments({uid})
+        item = cached[uid][1] if uid in cached else await self.market.instrument(uid)
+        if item.get("uid") != uid:
+            raise BrokerError("Инструмент не найден.")
+        return item
+
+    async def prompt_alert(
+        self, message: Message, user: int, uid: str, direction: AlertDirection
+    ) -> None:
+        item = await self.alert_instrument(uid)
+        name = instrument_label(item, uid)
+        comparison = (
+            "достигнет указанной цены или будет выше"
+            if direction == "above"
+            else ("достигнет указанной цены или будет ниже")
+        )
+        unit = price_unit(item) or "единицы котировки брокера"
+        prompt = await message.answer(
+            **as_list(
+                Bold(name),
+                f"Уведомление сработает один раз, когда цена {comparison}.",
+                "",
+                f"Ответьте на это сообщение числом. Единица котировки: {unit}.",
+            ).as_kwargs(),
+            reply_markup=ForceReply(input_field_placeholder="Например, 85,50", selective=False),
+        )
+        self.alert_inputs[user] = AlertInput(item, direction, prompt.message_id, monotonic() + 600)
+
+    async def accept_alert_input(self, message: Message, user: int) -> bool:
+        pending = self.alert_inputs.get(user)
+        reply = message.reply_to_message
+        if pending is None or reply is None or reply.message_id != pending.message_id:
+            return False
+        if pending.expires_at <= monotonic():
+            self.alert_inputs.pop(user, None)
+            await show_page(
+                message,
+                ("Время ввода истекло. Выберите бумагу заново.", [[("Ценовые пороги", "levels")]]),
+                "levels",
+                editing=False,
+            )
+            return True
+        try:
+            threshold = parse_threshold(message.text or "")
+        except ValueError:
+            prompt = await message.answer(
+                "Введите положительную цену, например 85,50.",
+                reply_markup=ForceReply(input_field_placeholder="Цена", selective=False),
+            )
+            self.alert_inputs[user] = AlertInput(
+                pending.instrument, pending.direction, prompt.message_id, pending.expires_at
+            )
+            return True
+        # Claim this prompt before the database call so simultaneous replies cannot overwrite it.
+        self.alert_inputs.pop(user, None)
+        item = pending.instrument
+        uid = item["uid"]
+        await save_alert(self.store, user, uid, pending.direction, threshold, instrument=item)
+        condition = "от" if pending.direction == "above" else "до"
+        threshold_text = f"{condition} {compact_number(threshold)} {price_unit(item)}".rstrip()
+        body = as_list(Bold("Порог сохранён"), field(instrument_label(item, uid), threshold_text))
+        rows = [[("Ценовые пороги", "levels")], [("Карточка", f"card:{uid}")]]
+        await show_page(message, (body, rows), "levels", editing=False)
+        return True
+
+    async def price_alert_settings(self, route: str, user: int) -> Page:
+        if route.startswith("level:pick:"):
+            try:
+                _, portfolios, _ = await self.current(user)
+            except BrokerError:
+                portfolios = {}
+            items = {
+                p["instrumentUid"]: position_label(p)
+                for _, p in position_items(portfolios)
+                if re.fullmatch(ALERT_UID, p.get("instrumentUid") or "")
+                and p.get("instrumentType") != "currency"
+            }
+            papers = sorted(items.items(), key=lambda pair: pair[1].casefold())
+            page = min(int(route.rsplit(":", 1)[1]), max(0, (len(papers) - 1) // ALERT_PAGE_SIZE))
+            rows = [
+                [(name, f"level:paper:{uid}")]
+                for uid, name in papers[page * ALERT_PAGE_SIZE : (page + 1) * ALERT_PAGE_SIZE]
+            ]
+            arrows = []
+            if page:
+                arrows.append(("←", f"level:pick:{page - 1}"))
+            if len(papers) > (page + 1) * ALERT_PAGE_SIZE:
+                arrows.append(("→", f"level:pick:{page + 1}"))
+            if arrows:
+                rows.append(arrows)
+            rows.extend([[("Найти другую бумагу", "search")], [("Назад", "levels")]])
+            description = (
+                "Выберите бумагу из портфеля или воспользуйтесь поиском."
+                if papers
+                else "Бумаги из портфеля пока недоступны. Можно воспользоваться поиском."
+            )
+            return as_list(Bold("Выберите бумагу"), description), rows
+        if route.startswith("level:paper:"):
+            uid = route.rsplit(":", 1)[1]
+            item = await self.alert_instrument(uid)
+            title = instrument_label(item, uid)
+            unit = price_unit(item) or "единицы котировки брокера"
+            return as_list(
+                Bold(title),
+                "",
+                Bold("Оповещение о цене"),
+                "Выберите условие срабатывания.",
+                field("Единица котировки", unit),
+            ), [
+                [("Цена от… ↑", f"level:set:a:{uid}"), ("Цена до… ↓", f"level:set:b:{uid}")],
+                [("Ценовые пороги", "levels"), ("Карточка", f"card:{uid}")],
+            ]
+        if route.startswith("level:drop:"):
+            _, _, side, uid = route.split(":")
+            await remove_alert(self.store, user, uid, ALERT_DIRECTIONS[side])
+            route = "levels"
+
+        rules = await get_alerts(self.store, {user})
+        instruments = await self.store.instruments({rule.uid for rule in rules}) if rules else {}
+        numbered = [
+            (instrument_label(instruments.get(rule.uid, ("", {}))[1], rule.uid), rule)
+            for rule in rules
+        ]
+        ordered = sorted(numbered, key=lambda pair: (pair[0].casefold(), pair[1].direction))
+        number = int(route.split(":", 1)[1]) if route.startswith("levels:") else 0
+        page = min(number, max(0, (len(ordered) - 1) // ALERT_PAGE_SIZE))
+        lines: list[str | Text] = [
+            Bold("Ценовые пороги"),
+            Italic("Одно уведомление на каждый порог"),
+        ]
+        rows = []
+        for name, rule in ordered[page * ALERT_PAGE_SIZE : (page + 1) * ALERT_PAGE_SIZE]:
+            side = "a" if rule.direction == "above" else "b"
+            condition = "от" if side == "a" else "до"
+            threshold = compact_number(Decimal(rule.threshold))
+            unit = price_unit(instruments.get(rule.uid, ("", {}))[1])
+            lines.append(field(name, f"{condition} {threshold} {unit}".rstrip()))
+            if re.fullmatch(ALERT_UID, rule.uid):
+                rows.append(
+                    [
+                        (
+                            f"Убрать · {condition} {threshold} · {name}",
+                            f"level:drop:{side}:{rule.uid}",
+                        )
+                    ]
+                )
+        if not ordered:
+            lines += ["", "Активных порогов пока нет."]
+        arrows = []
+        if page:
+            arrows.append(("←", f"levels:{page - 1}"))
+        if len(ordered) > (page + 1) * ALERT_PAGE_SIZE:
+            arrows.append(("→", f"levels:{page + 1}"))
+        if arrows:
+            rows.append(arrows)
+        rows.extend([[("Добавить порог", "level:pick:0")], [("Назад", "alerts")]])
+        return as_list(*lines), rows
+
     async def daily_rule(self, user: int) -> DailyReportRule:
         saved = await self.store.daily_reports({user})
         return saved.get(user, default_daily_report(self.settings))
@@ -468,9 +655,8 @@ class MonitorBot:
             return (
                 "Управляйте ботом через кнопки. Отправьте тикер или ISIN для поиска.\n"
                 "/position ТИКЕР · карточка\n"
-                "/alert UID above 100.50 · одно уведомление при достижении цены\n"
-                "Для нижнего порога укажите below. Для облигаций порог в процентах."
-                "\n/clearalerts · отключить все свои правила"
+                "Для оповещений о цене откройте «Уведомления» → «Ценовые пороги»."
+                "\n/clearalerts · отключить все ценовые пороги"
             ), []
         if route == "status":
             latest = await self.store.latest()
@@ -489,17 +675,14 @@ class MonitorBot:
         if route == "alerts":
             rule = await self.daily_rule(user)
             rules = await get_alerts(self.store, {user})
-            lines = [
+            return as_list(
                 Bold("Уведомления"),
                 "",
                 field("Ежедневная сводка", self.daily_label(rule)),
-                "",
-                Bold("Ценовые пороги"),
-                *(f"{r.uid} · {r.direction} · {r.threshold}" for r in rules),
-                *([] if rules else ["Правил нет."]),
-                Italic("Команды для ценовых порогов доступны в /help."),
-            ]
-            return as_list(*lines), [[("Ежедневная сводка", "daily")]]
+                field("Ценовые пороги", f"активных правил · {len(rules)}"),
+            ), [[("Ежедневная сводка", "daily")], [("Ценовые пороги", "levels")]]
+        if route == "levels" or route.startswith(("levels:", "level:")):
+            return await self.price_alert_settings(route, user)
         if route == "daily" or route.startswith("daily:"):
             return await self.daily_settings(route, user)
         if route.startswith(("card:", "info:", "chart:")):
@@ -777,30 +960,21 @@ class MonitorBot:
                 args = parts[1].split() if len(parts) == 2 else []
                 try:
                     uid, direction, level = args
-                    threshold = Decimal(level)
-                    if (
-                        direction not in {"above", "below"}
-                        or not threshold.is_finite()
-                        or not (0 < threshold <= Decimal(1000000000))
-                        or len(uid) != 36
-                        or len(level) > 24
-                    ):
+                    threshold = parse_threshold(level)
+                    if direction not in {"above", "below"} or len(uid) != 36:
                         raise ValueError
-                except (ValueError, InvalidOperation):
+                except ValueError:
                     await message.answer("Формат: /alert UID above 100.50")
                     return
-                item = await profile.broker.read(
-                    INSTRUMENTS,
-                    "GetInstrumentBy",
-                    {
-                        "idType": "INSTRUMENT_ID_TYPE_UID",
-                        "id": uid,
-                    },
+                item = await profile.alert_instrument(uid)
+                await save_alert(
+                    profile.store,
+                    user,
+                    uid,
+                    cast(AlertDirection, direction),
+                    threshold,
+                    instrument=item,
                 )
-                if item.get("instrument", {}).get("uid") != uid:
-                    await message.answer("Инструмент не найден.")
-                    return
-                await save_alert(profile.store, user, uid, direction, threshold)
                 await message.answer("Одноразовый ценовой порог сохранён.")
                 return
             if route == "clearalerts":
@@ -826,15 +1000,27 @@ class MonitorBot:
                 r"[A-Za-z0-9_-]{1,58}|dividends|coupons|calendar(?::(?:all|coupons|dividends):[0-9]{1,3})?|"
                 r"history|analytics|search|"
                 r"daily(?::(?:times|preview|mode:(?:off|main|evening|both)|time:[0-9]{4}))?|"
+                rf"levels(?::[0-9]{{1,6}})?|level:(?:pick:[0-9]{{1,6}}|paper:{ALERT_UID}|"
+                rf"(?:set|drop):[ab]:{ALERT_UID})|"
                 r"alerts|reports|today|week|month|year|csv|xlsx|settings)$"
             )
         )
         async def callback(query: CallbackQuery, profile: "MonitorBot") -> None:
             assert isinstance(query.message, Message) and query.data
-            await profile.callback_page(query, query.message, query.data)
+            if query.data.startswith("level:set:"):
+                _, _, side, uid = query.data.split(":")
+                await query.answer("Введите цену в ответ на сообщение.")
+                await profile.prompt_alert(
+                    query.message, query.from_user.id, uid, ALERT_DIRECTIONS[side]
+                )
+            else:
+                await profile.callback_page(query, query.message, query.data)
 
         @router.message(F.text & ~F.text.startswith("/"))
         async def search_message(message: Message, profile: "MonitorBot") -> None:
+            assert message.from_user is not None
+            if await profile.accept_alert_input(message, message.from_user.id):
+                return
             text, rows = await profile.search(message.text or "")
             await message.answer(text, reply_markup=keyboard(rows + [[("Главное меню", "menu")]]))
 
