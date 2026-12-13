@@ -17,6 +17,8 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr
     tinvest_token: SecretStr
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = Field(default="gemini-2.5-flash-lite", pattern=r"^gemini-[a-zA-Z0-9._-]+$")
     tinvest_ca_file: Path | None = None
     onboarding_public_url: str | None = None
     onboarding_port: int = Field(default=8765, ge=1024, le=65535)

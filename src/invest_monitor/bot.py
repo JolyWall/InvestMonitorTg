@@ -30,6 +30,7 @@ from .config import REPORT_TIME_PATTERN, ReportMode, Settings
 from .delivery import state_counts
 from .domain import Money, Payload, quotation, timestamp
 from .exports import csv_bytes, sheets, xlsx_bytes
+from .gemini import GeminiChat, portfolio_context
 from .market_pages import MarketPages
 from .notify import (
     AlertDirection,
@@ -217,6 +218,8 @@ class MonitorBot:
         self.store = store
         self.broker = broker
         self.market = MarketPages(broker)
+        self.ai_chats: dict[int, GeminiChat] = {}
+        self.search_prompts: dict[int, int] = {}
         self.alert_inputs: dict[int, AlertInput] = {}
         self.handlers: set[asyncio.Task[Any]] = set()
         self.opening_pages: set[tuple[int, int]] = set()
@@ -657,6 +660,11 @@ class MonitorBot:
                 "/position ТИКЕР · карточка\n"
                 "Для оповещений о цене откройте «Уведомления» → «Ценовые пороги»."
                 "\n/clearalerts · отключить все ценовые пороги"
+                + (
+                    "\n/ai · включить или выключить чат с Gemini"
+                    if self.settings.gemini_api_key is not None
+                    else ""
+                )
             ), []
         if route == "status":
             latest = await self.store.latest()
@@ -936,6 +944,7 @@ class MonitorBot:
             "alert",
             "clearalerts",
             "reporttime",
+            "ai",
         ]
 
         @router.message(Command(*commands))
@@ -944,6 +953,41 @@ class MonitorBot:
             parts = message.text.split(maxsplit=1)
             route = parts[0][1:].split("@", 1)[0]
             user = message.from_user.id
+            if route == "ai":
+                action = parts[1].strip().lower() if len(parts) == 2 else ""
+                if action == "off":
+                    profile.ai_chats.pop(user, None)
+                    await message.answer("Gemini выключен. Контекст удалён из памяти бота.")
+                elif profile.settings.gemini_api_key is None:
+                    await message.answer("Gemini ещё не настроен на сервере.")
+                elif action == "portfolio":
+                    await message.answer(
+                        "Этот режим отправляет Google состав и суммы по классам активов "
+                        "выбранных счетов вместе с вопросами. Номера счетов и токены "
+                        "не прикладываются. Google может использовать данные бесплатного тарифа "
+                        "для улучшения продуктов. Включить: /ai portfolio on."
+                    )
+                elif action == "portfolio on":
+                    profile.ai_chats[user] = GeminiChat(with_portfolio=True)
+                    await message.answer(
+                        "Анализ портфеля включён. Спроси, например, «Оцени соотношение "
+                        "облигаций и фондов». Чтобы вернуться к чату без портфеля, отправь /ai on."
+                    )
+                elif action == "on":
+                    profile.ai_chats[user] = GeminiChat()
+                    await message.answer(
+                        "Gemini включён. Пиши вопрос прямо в чат. Google получит текст "
+                        "вопросов и несколько последних реплик. Не отправляй личные данные. "
+                        "Для отключения отправь /ai off."
+                    )
+                else:
+                    await message.answer(
+                        "Gemini получает текст вопросов и несколько последних реплик. "
+                        "Бот не прикладывает данные портфеля. На бесплатном тарифе Google "
+                        "может использовать текст для улучшения продуктов. "
+                        "Обычный чат: /ai on. Анализ портфеля: /ai portfolio. Выключить: /ai off."
+                    )
+                return
             if route == "reporttime":
                 local_time = parts[1].strip() if len(parts) == 2 else ""
                 if not re.fullmatch(REPORT_TIME_PATTERN, local_time):
@@ -1007,7 +1051,14 @@ class MonitorBot:
         )
         async def callback(query: CallbackQuery, profile: "MonitorBot") -> None:
             assert isinstance(query.message, Message) and query.data
-            if query.data.startswith("level:set:"):
+            if query.data == "search" and query.from_user.id in profile.ai_chats:
+                await query.answer()
+                prompt = await query.message.answer(
+                    "Ответь на это сообщение тикером, ISIN или названием эмитента.",
+                    reply_markup=ForceReply(selective=True),
+                )
+                profile.search_prompts[query.from_user.id] = prompt.message_id
+            elif query.data.startswith("level:set:"):
                 _, _, side, uid = query.data.split(":")
                 await query.answer("Введите цену в ответ на сообщение.")
                 await profile.prompt_alert(
@@ -1019,8 +1070,27 @@ class MonitorBot:
         @router.message(F.text & ~F.text.startswith("/"))
         async def search_message(message: Message, profile: "MonitorBot") -> None:
             assert message.from_user is not None
-            if await profile.accept_alert_input(message, message.from_user.id):
+            user = message.from_user.id
+            if await profile.accept_alert_input(message, user):
                 return
+            reply = message.reply_to_message
+            in_search = reply is not None and reply.message_id == profile.search_prompts.get(user)
+            chat = profile.ai_chats.get(user)
+            if chat is not None and not in_search:
+                context = None
+                if chat.with_portfolio:
+                    try:
+                        at, portfolios, _ = await profile.current(user)
+                    except BrokerError:
+                        context = "Свежий снимок недоступен. Сообщи об этом при вопросе о портфеле."
+                    else:
+                        context = portfolio_context(at, portfolios, profile.tz)
+                answer = await chat.answer(profile.settings, (message.text or "").strip(), context)
+                if profile.ai_chats.get(user) is chat:
+                    await message.answer(answer, parse_mode=None)
+                return
+            if in_search:
+                profile.search_prompts.pop(user, None)
             text, rows = await profile.search(message.text or "")
             await message.answer(text, reply_markup=keyboard(rows + [[("Главное меню", "menu")]]))
 
